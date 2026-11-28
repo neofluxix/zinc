@@ -442,7 +442,9 @@ async function translateWithGemini(t,text,srcName,tgtName,key){
     .slice(-2)
     .map(x=>`${x.side==="me"?L.n1:L.n2}: ${x.inT} -> ${x.outT}`)
     .join("\n");
-  const sys=`Translate spoken ${srcName} into natural ${tgtName}. The input comes from live speech recognition, so infer intended punctuation or minor phonetic transcription typos from context. Preserve proper nouns, names, numbers, and tone. Output ONLY the ${tgtName} translation with no quotes, labels, or commentary.`+(recent?`\nRecent conversation context (do NOT translate or repeat):\n${recent}`:"");
+  const hasAlts=Array.isArray(t.alts)&&t.alts.length>0&&(t.conf<0||t.conf<0.85);
+  const altsHint=hasAlts?`\nOther speech-recognition guesses for this noisy utterance (use only if the main input looks garbled or implausible in context): ${t.alts.map(a=>`"${a}"`).join(", ")}`:"";
+  const sys=`Translate spoken ${srcName} into natural ${tgtName}. The input comes from live speech recognition, so infer intended punctuation or minor phonetic transcription typos from context. Preserve proper nouns, names, numbers, and tone. Output ONLY the ${tgtName} translation with no quotes, labels, or commentary.`+altsHint+(recent?`\nRecent conversation context (do NOT translate or repeat):\n${recent}`:"");
 
   let useThinkingCfg=true;
   for(let i=flashModelIdx;i<models.length;i++){

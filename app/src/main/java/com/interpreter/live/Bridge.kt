@@ -1,9 +1,16 @@
 package com.interpreter.live
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,10 +34,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.SpeechService
 import java.util.Locale
 import java.util.concurrent.Executors
-import org.vosk.android.RecognitionListener as VoskListener
+import kotlin.math.log10
+import kotlin.math.sqrt
 
 /**
  * Everything that runs on the phone, exposed to the page as `Android`:
@@ -39,11 +46,16 @@ import org.vosk.android.RecognitionListener as VoskListener
  */
 class Bridge(private val act: Activity, private val web: WebView) {
 
+    private class VoskSession(val gen: Int) {
+        @Volatile var stopRequested = false
+        @Volatile var aborted = false
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val loader = Executors.newSingleThreadExecutor()
 
     private var recognizer: SpeechRecognizer? = null
-    private var vosk: SpeechService? = null
+    @Volatile private var voskSession: VoskSession? = null
     private val voskModels = HashMap<String, Model>()
     private var tts: TextToSpeech? = null
     @Volatile private var ttsStatus = -1
@@ -158,8 +170,8 @@ class Bridge(private val act: Activity, private val web: WebView) {
     }
 
     private fun releaseAudioInputs() {
-        vosk?.let { try { it.shutdown() } catch (_: Exception) { } }
-        vosk = null
+        voskSession?.aborted = true
+        voskSession = null
         recognizer?.let {
             try { it.cancel() } catch (_: Exception) { }
             try { it.destroy() } catch (_: Exception) { }
@@ -199,8 +211,8 @@ class Bridge(private val act: Activity, private val web: WebView) {
     /** Stops the active recognizer so any partial speech finalizes cleanly. */
     @JavascriptInterface
     fun stopListening() {
+        voskSession?.stopRequested = true
         main.post {
-            vosk?.let { try { it.stop() } catch (_: Exception) { } }
             recognizer?.let { try { it.stopListening() } catch (_: Exception) { } }
         }
     }
@@ -209,7 +221,29 @@ class Bridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun cancelListening() {
         listenGen++
+        voskSession?.aborted = true
         main.post { releaseAudioInputs() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createVoskRecorder(): AudioRecord? {
+        val rate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            .coerceAtLeast(3200)
+        val bufBytes = maxOf(minBuf * 2, 4096)
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (src in sources) {
+            try {
+                val rec = AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufBytes)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) return rec
+                rec.release()
+            } catch (_: Throwable) { }
+        }
+        return null
     }
 
     private fun listenVosk(key: String, tag: String, silenceMs: Int, gen: Int) {
@@ -217,8 +251,10 @@ class Bridge(private val act: Activity, private val web: WebView) {
             emit("error", "The built-in voice engine crashed on this phone and is switched off.")
             return
         }
+        val session = VoskSession(gen)
+        voskSession = session
         loader.execute {
-            if (gen != listenGen || dead) return@execute
+            if (session.aborted || gen != listenGen || dead) return@execute
             try {
                 emit("which", "zinc")
                 val path = Packs.voskPath(act, key) ?: throw IllegalStateException("voice pack is missing")
@@ -231,38 +267,39 @@ class Bridge(private val act: Activity, private val web: WebView) {
                         setPartialWords(true)
                     } catch (_: Throwable) { }
                 }
-                val svc = SpeechService(rec, 16000.0f)
                 loadMarker.delete()
-                if (gen != listenGen || dead) {
-                    try { svc.shutdown() } catch (_: Exception) { }
+                if (session.aborted || gen != listenGen || dead) {
+                    try { rec.close() } catch (_: Throwable) { }
                     return@execute
                 }
                 emit("engine", "")
-                main.post {
-                    if (gen != listenGen || dead) {
-                        try { svc.shutdown() } catch (_: Exception) { }
-                        return@post
-                    }
-                    try { runVosk(svc, tag, silenceMs, gen) }
-                    catch (t: Throwable) {
-                        try { svc.shutdown() } catch (_: Exception) { }
-                        emit("error", "Couldn't start the microphone: ${t.message}")
-                    }
-                }
+                runVosk(session, rec, tag, silenceMs, gen)
             } catch (t: Throwable) {
                 loadMarker.delete()
-                if (gen == listenGen && !dead) emit("error", "Voice engine failed: ${t.javaClass.simpleName} ${t.message}")
+                if (!session.aborted && gen == listenGen && !dead) {
+                    emit("error", "Voice engine failed: ${t.javaClass.simpleName} ${t.message}")
+                }
             }
         }
     }
 
-    private fun runVosk(svc: SpeechService, tag: String, silenceMs: Int, gen: Int) {
-        vosk = svc
+    private fun runVosk(session: VoskSession, rec: Recognizer, tag: String, silenceMs: Int, gen: Int) {
+        val recorder = createVoskRecorder()
+        if (recorder == null) {
+            try { rec.close() } catch (_: Throwable) { }
+            if (!session.aborted && gen == listenGen && !dead) {
+                emit("error", "Couldn't open the microphone.")
+            }
+            return
+        }
+
+        val sid = recorder.audioSessionId
+        val ns = if (NoiseSuppressor.isAvailable()) try { NoiseSuppressor.create(sid)?.apply { enabled = true } } catch (_: Throwable) { null } else null
+        val agc = if (AutomaticGainControl.isAvailable()) try { AutomaticGainControl.create(sid)?.apply { enabled = true } } catch (_: Throwable) { null } else null
+        val aec = if (AcousticEchoCanceler.isAvailable()) try { AcousticEchoCanceler.create(sid)?.apply { enabled = true } } catch (_: Throwable) { null } else null
+
         val sb = StringBuilder()
         val accWords = JSONArray()
-        var finished = false
-        var lastAct = System.currentTimeMillis()
-        var lastPartial = ""
         val cjk = tag.startsWith("zh") || tag.startsWith("ja")
         fun clean(s: String) = if (cjk) s.replace(" ", "") else s
 
@@ -285,81 +322,113 @@ class Bridge(private val act: Activity, private val web: WebView) {
             return out
         }
 
-        fun close() {
-            finished = true
-            if (vosk === svc) vosk = null
-            try { svc.shutdown() } catch (_: Exception) { }
-        }
-        fun finish(extra: String, finalObj: JSONObject? = null) {
-            if (finished) return
-            for (item in extractWords(finalObj, "result")) accWords.put(item)
-            var sum = 0.0
-            var cnt = 0
-            for (i in 0 until accWords.length()) {
-                val c = accWords.optJSONObject(i)?.optDouble("c", -1.0) ?: -1.0
-                if (c >= 0.0) { sum += c; cnt++ }
-            }
-            val avgConf = if (cnt > 0) sum / cnt else -1.0
-            val t = clean((sb.toString() + " " + extra).trim())
-            close()
-            if (gen != listenGen || dead) return
-            if (t.isNotEmpty()) {
-                emit("surety", JSONObject().put("partial", false).put("conf", avgConf).put("words", accWords).toString())
-            }
-            emit("final", t)
-        }
+        try {
+            recorder.startRecording()
+            val buf = ByteArray(2048) // ~64ms at 16 kHz mono 16-bit PCM
+            val startedAt = System.currentTimeMillis()
+            var lastAct = startedAt
+            var lastVoiceAt = startedAt
+            var lastPartial = ""
+            var noiseFloor = 0.0
+            var warmChunks = 0
+            var peakVoiceRms = 0.0
 
-        val tick = object : Runnable {
-            override fun run() {
-                if (finished || gen != listenGen || dead) return
-                val idle = System.currentTimeMillis() - lastAct
+            while (!session.aborted && !session.stopRequested && gen == listenGen && !dead) {
+                val n = recorder.read(buf, 0, buf.size)
+                if (n <= 0) {
+                    if (n < 0) break
+                    continue
+                }
+                if (session.aborted || gen != listenGen || dead) break
+
+                val samples = n / 2
+                var sumSq = 0.0
+                for (i in 0 until samples) {
+                    val lo = buf[i * 2].toInt() and 0xFF
+                    val hi = buf[i * 2 + 1].toInt()
+                    val s = (hi shl 8) or lo
+                    sumSq += s.toDouble() * s.toDouble()
+                }
+                val rms = if (samples > 0) sqrt(sumSq / samples) else 0.0
+                val now = System.currentTimeMillis()
+                if (now - lastRms > 80) {
+                    lastRms = now
+                    val rmsDb = (20.0 * log10((rms / 32768.0).coerceAtLeast(1e-5))).toFloat()
+                    val uiRms = (((rmsDb + 50f) / 50f) * 12f - 2f).coerceIn(-2f, 10f)
+                    emit("rms", uiRms.toString())
+                }
+
+                val heardNow = sb.isNotEmpty() || lastPartial.isNotEmpty()
+                if (!heardNow && warmChunks < 3) {
+                    noiseFloor = if (noiseFloor == 0.0) maxOf(80.0, rms) else (noiseFloor * 0.6 + maxOf(80.0, rms) * 0.4)
+                    warmChunks++
+                } else if (rms < noiseFloor * 1.25) {
+                    noiseFloor = maxOf(80.0, noiseFloor * 0.9 + rms * 0.1)
+                }
+
+                if (rec.acceptWaveForm(buf, n)) {
+                    val obj = JSONObject(rec.getResult() ?: "{}")
+                    val t = obj.optString("text")
+                    for (item in extractWords(obj, "result")) accWords.put(item)
+                    if (t.isNotEmpty()) {
+                        sb.append(' ').append(t)
+                        lastPartial = ""
+                        lastAct = now
+                        emit("surety", JSONObject().put("partial", true).put("words", accWords).toString())
+                        emit("partial", clean(sb.toString().trim()))
+                    }
+                } else {
+                    val obj = JSONObject(rec.getPartialResult() ?: "{}")
+                    val p = obj.optString("partial")
+                    if (p.isNotEmpty() && p != lastPartial) {
+                        lastPartial = p
+                        lastAct = now
+                        val words = mergeWords(extractWords(obj, "partial_result"))
+                        emit("surety", JSONObject().put("partial", true).put("words", words).toString())
+                        emit("partial", clean((sb.toString() + " " + p).trim()))
+                    }
+                }
+
                 val heard = sb.isNotEmpty() || lastPartial.isNotEmpty()
-                if ((heard && idle > silenceMs) || (!heard && idle > 7000)) {
-                    try { svc.stop() } catch (_: Exception) { }
-                    main.postDelayed({ finish("") }, 450)
-                    return
-                }
-                main.postDelayed(this, 100)
-            }
-        }
+                if (heard) peakVoiceRms = maxOf(peakVoiceRms, rms)
+                val voiceThresh = maxOf(noiseFloor * 2.2, peakVoiceRms * 0.22)
+                if (rms >= voiceThresh) lastVoiceAt = now
 
-        svc.startListening(object : VoskListener {
-            override fun onPartialResult(hypothesis: String?) {
-                if (finished || gen != listenGen || dead) return
-                val obj = JSONObject(hypothesis ?: "{}")
-                val p = obj.optString("partial")
-                if (p.isNotEmpty() && p != lastPartial) {
-                    lastPartial = p
-                    lastAct = System.currentTimeMillis()
-                    val words = mergeWords(extractWords(obj, "partial_result"))
-                    emit("surety", JSONObject().put("partial", true).put("words", words).toString())
-                    emit("partial", clean((sb.toString() + " " + p).trim()))
-                }
+                val quietStop = heard && (now - lastAct) > silenceMs
+                val crowdStop = heard && peakVoiceRms > noiseFloor * 2.5 && (now - lastVoiceAt) > (silenceMs + 300L)
+                val emptyTimeout = !heard && (now - startedAt) > 7000L
+                if (quietStop || crowdStop || emptyTimeout) break
             }
-            override fun onResult(hypothesis: String?) {
-                if (finished || gen != listenGen || dead) return
-                val obj = JSONObject(hypothesis ?: "{}")
-                val t = obj.optString("text")
-                for (item in extractWords(obj, "result")) accWords.put(item)
+
+            if (!session.aborted && gen == listenGen && !dead) {
+                val finalObj = JSONObject(rec.getFinalResult() ?: "{}")
+                for (item in extractWords(finalObj, "result")) accWords.put(item)
+                var sum = 0.0
+                var cnt = 0
+                for (i in 0 until accWords.length()) {
+                    val c = accWords.optJSONObject(i)?.optDouble("c", -1.0) ?: -1.0
+                    if (c >= 0.0) { sum += c; cnt++ }
+                }
+                val avgConf = if (cnt > 0) sum / cnt else -1.0
+                val t = clean((sb.toString() + " " + finalObj.optString("text")).trim())
                 if (t.isNotEmpty()) {
-                    sb.append(' ').append(t)
-                    lastPartial = ""
-                    lastAct = System.currentTimeMillis()
-                    emit("surety", JSONObject().put("partial", true).put("words", accWords).toString())
-                    emit("partial", clean(sb.toString().trim()))
+                    emit("surety", JSONObject().put("partial", false).put("conf", avgConf).put("words", accWords).toString())
                 }
+                emit("final", t)
             }
-            override fun onFinalResult(hypothesis: String?) {
-                val obj = JSONObject(hypothesis ?: "{}")
-                finish(obj.optString("text"), obj)
+        } catch (t: Throwable) {
+            if (!session.aborted && gen == listenGen && !dead) {
+                emit("error", "Voice engine error: ${t.message}")
             }
-            override fun onError(exception: Exception?) {
-                close()
-                if (gen == listenGen && !dead) emit("error", "Voice engine error: ${exception?.message}")
-            }
-            override fun onTimeout() { finish("") }
-        })
-        main.postDelayed(tick, 300)
+        } finally {
+            if (voskSession === session) voskSession = null
+            try { recorder.stop() } catch (_: Exception) { }
+            try { ns?.release() } catch (_: Throwable) { }
+            try { agc?.release() } catch (_: Throwable) { }
+            try { aec?.release() } catch (_: Throwable) { }
+            try { recorder.release() } catch (_: Exception) { }
+            try { rec.close() } catch (_: Throwable) { }
+        }
     }
 
     // System & Google on-device SpeechRecognizer runners.
@@ -419,6 +488,11 @@ class Bridge(private val act: Activity, private val web: WebView) {
         var endedAt = 0L
         var lastPartial = ""
         var lastPartialAt = 0L
+        var ambientRms = -2f
+        var floorSum = 0f
+        var floorCount = 0
+        var peakRms = -2f
+        var lastVoiceAt = System.currentTimeMillis()
         val cjk = tag.startsWith("zh") || tag.startsWith("ja")
         val watchdogHolder = arrayOfNulls<Runnable>(1)
 
@@ -438,12 +512,14 @@ class Bridge(private val act: Activity, private val web: WebView) {
             emit("final", txt)
         }
 
-        // Nudge SpeechRecognizer to finalize promptly when partial text goes quiet, preventing multi-second OEM hangs.
+        // Nudge SpeechRecognizer to finalize promptly on quiet pause or when distant crowd babble keeps partials flickering after near-field voice drops.
         val watchdog = object : Runnable {
             override fun run() {
                 if (done || gen != listenGen || dead) return
                 val now = System.currentTimeMillis()
-                if (!ended && lastPartial.isNotEmpty() && (now - lastPartialAt) >= silenceMs + 350L) {
+                val quietEnd = lastPartial.isNotEmpty() && (now - lastPartialAt) >= silenceMs + 350L
+                val crowdEnd = lastPartial.isNotEmpty() && (peakRms - ambientRms) >= 2.2f && (now - lastVoiceAt) >= silenceMs + 450L
+                if (!ended && (quietEnd || crowdEnd)) {
                     ended = true
                     endedAt = now
                     try { r.stopListening() } catch (_: Exception) { }
@@ -463,6 +539,15 @@ class Bridge(private val act: Activity, private val web: WebView) {
                 if (done || gen != listenGen || dead) return
                 val now = System.currentTimeMillis()
                 if (now - lastRms > 80) { lastRms = now; emit("rms", rmsdB.toString()) }
+                if (lastPartial.isEmpty() && floorCount < 5) {
+                    floorSum += rmsdB
+                    floorCount++
+                    ambientRms = (floorSum / floorCount).coerceAtMost(4f)
+                } else if (lastPartial.isNotEmpty()) {
+                    peakRms = maxOf(peakRms, rmsdB)
+                    val thresh = maxOf(ambientRms + 1.8f, peakRms - 3.5f)
+                    if (rmsdB >= thresh) lastVoiceAt = now
+                }
             }
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {
@@ -519,7 +604,7 @@ class Bridge(private val act: Activity, private val web: WebView) {
                 val conf = scores?.firstOrNull()?.takeIf { it in 0f..1f } ?: -1f
                 val alts = JSONArray()
                 if (list != null) {
-                    for (i in 1 until minOf(list.size, 3)) {
+                    for (i in 1 until minOf(list.size, 4)) {
                         val a = list[i]
                         if (!a.isNullOrBlank() && a != txt) alts.put(a)
                     }
@@ -538,8 +623,10 @@ class Bridge(private val act: Activity, private val web: WebView) {
                     else -> "$stable $unstable"
                 }
                 if (combined.isNotEmpty() && combined != lastPartial) {
+                    val now = System.currentTimeMillis()
+                    if (lastPartial.isEmpty()) lastVoiceAt = now
                     lastPartial = combined
-                    lastPartialAt = System.currentTimeMillis()
+                    lastPartialAt = now
                     emit("partial", combined)
                 }
             }
@@ -767,7 +854,8 @@ class Bridge(private val act: Activity, private val web: WebView) {
     fun shutdown() {
         dead = true
         listenGen++
-        vosk?.let { try { it.shutdown() } catch (_: Exception) { } }
+        voskSession?.aborted = true
+        voskSession = null
         recognizer?.destroy()
         tts?.shutdown()
         translators.values.forEach { it.close() }
